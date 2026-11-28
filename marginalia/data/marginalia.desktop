@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Marginalia
+GenericName=PDF Reader
+Comment=Read, annotate and sign PDF documents
+Exec=marginalia %F
+Icon=marginalia
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+Keywords=pdf;reader;viewer;annotate;highlight;sign;signature;
+StartupNotify=true
+StartupWMClass=marginalia

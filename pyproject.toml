@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "marginalia-pdf"
+version = "0.1.0"
+description = "A PDF reader, annotator and signer for the Linux desktop"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["PySide6>=6.5", "PyMuPDF>=1.24"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.gui-scripts]
+marginalia = "marginalia.app:main"
+
+[tool.setuptools]
+packages = ["marginalia"]
+
+[tool.setuptools.package-data]
+marginalia = ["data/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
