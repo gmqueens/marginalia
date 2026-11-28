@@ -44,6 +44,10 @@ _ICONS = {
     "arrow": '<path d="M5 19L19 5M11 5h8v8"/>',
     "sign": '<path d="M3 16c3-8 5-10 6-9s-2 8 0 8 3-5 5-5 1 4 3 4 2-1 4-2M3 20.500h18"/>',
     "sidebar": '<rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M9 4v16"/>',
+    "image": '<rect x="3" y="5" width="18" height="14" rx="1.5"/><circle cx="8.5" cy="10" r="1.6"/>'
+    '<path d="M4 17l5-5 4 4 2.500-2.500L20 17"/>',
+    "redact": '<rect x="4" y="3" width="16" height="18" rx="1.5"/><path d="M7.500 7.500h9M7.500 17h6"/>'
+    '<rect x="7" y="10.500" width="10" height="3.500" fill="{c}"/>',
     "trash": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
 }
 
@@ -51,7 +55,7 @@ _cache: dict = {}
 
 
 def _render(name: str, color: QColor, size: int, dpr: float) -> QPixmap:
-    svg = _SVG.format(c=color.name(), body=_ICONS[name])
+    svg = _SVG.format(c=color.name(), body=_ICONS[name].replace("{c}", color.name()))
     renderer = QSvgRenderer(QByteArray(svg.encode()))
     pixmap = QPixmap(int(size * dpr), int(size * dpr))
     pixmap.fill(Qt.GlobalColor.transparent)

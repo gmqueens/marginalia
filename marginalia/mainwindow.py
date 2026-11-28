@@ -5,7 +5,7 @@ import json
 import os
 
 from PySide6.QtCore import QPointF, QRectF, QSettings, QSizeF, QStandardPaths, Qt, QUrl
-from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPainter
+from PySide6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QKeySequence, QPainter
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
     QColorDialog,
@@ -31,12 +31,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__
-from .document import PasswordRequired, PdfDocument
+from . import __version__, images
+from .document import PasswordRequired, PdfDocument, RedactionError
 from .icons import icon, swatch
 from .sidebar import Sidebar
 from .signature import CreateSignatureDialog, ManageSignaturesDialog, SignatureStore
-from .view import DEFAULT_COLORS, MARKUP, PdfView, pixmap_to_qimage
+from .view import DEFAULT_COLORS, MARKUP, SHAPES, PdfView, pixmap_to_qimage
 
 APP_NAME = "Marginalia"
 ZOOM_PRESETS = ["Fit Width", "Fit Page", "50%", "75%", "100%", "125%", "150%", "200%", "300%", "400%"]
@@ -55,6 +55,7 @@ TOOL_DEFS = [
     ("ellipse", "&Ellipse", "ellipse", "O"),
     ("line", "&Line", "line", "L"),
     ("arrow", "&Arrow", "arrow", "A"),
+    ("redact", "Reda&ct", "redact", "X"),
 ]
 
 
@@ -153,6 +154,13 @@ class MainWindow(QMainWindow):
         self.act_undo = a("&Undo", lambda: self._with_view(PdfView.undo), Std.Undo, "undo")
         self.act_redo = a("&Redo", lambda: self._with_view(PdfView.redo), "Ctrl+Shift+Z", "redo")
         self.act_copy = a("&Copy", lambda: self._with_view(PdfView.copy_selection), Std.Copy)
+        self.act_paste = a("&Paste Picture", self.paste, Std.Paste)
+        self.act_insert_image = a(
+            "&Picture…", self.insert_image_dialog, "I", "image", "Add a picture from a file (I)"
+        )
+        self.act_delete_page = a("Delete Pa&ge", self.delete_page, None, "trash")
+        self.act_apply_redactions = a("Appl&y Redactions…", self.apply_redactions, "Ctrl+Shift+R")
+        self.act_clear_redactions = a("Clear Redaction &Marks", self.clear_redactions)
         self.act_delete = a("&Delete Annotation", lambda: self._with_view(PdfView.delete_selected_annot))
         self.act_find = a("&Find…", self._focus_search, Std.Find, "search")
         self.act_find_next = a("Find &Next", lambda: self.find(True), "F3")
@@ -188,7 +196,8 @@ class MainWindow(QMainWindow):
             self.act_save, self.act_save_as, self.act_print, self.act_close, self.act_find,
             self.act_find_next, self.act_find_prev, self.act_zoom_in, self.act_zoom_out,
             self.act_actual, self.act_fit_width, self.act_fit_page, self.act_prev, self.act_next,
-            self.act_sign, *self.tool_actions.values(),
+            self.act_sign, self.act_paste, self.act_insert_image, self.act_apply_redactions,
+            self.act_clear_redactions, *self.tool_actions.values(),
         ]  # fmt: skip
 
     def _build_toolbars(self) -> None:
@@ -241,9 +250,25 @@ class MainWindow(QMainWindow):
         tools.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.addToolBar(tools)
         for tool, *_ in TOOL_DEFS:
+            if tool == "redact":
+                continue  # gets a button with a menu, below
             tools.addAction(self.tool_actions[tool])
+            if tool in SHAPES:  # their icons say it all, and the toolbar stays short
+                tools.widgetForAction(self.tool_actions[tool]).setToolButtonStyle(
+                    Qt.ToolButtonStyle.ToolButtonIconOnly
+                )
             if tool in ("select", "strikeout", "ink"):
                 tools.addSeparator()
+        tools.addSeparator()
+        tools.addAction(self.act_insert_image)
+        self.redact_button = QToolButton()
+        self.redact_button.setDefaultAction(self.tool_actions["redact"])
+        self.redact_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.redact_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        redact_menu = QMenu(self.redact_button)
+        redact_menu.addActions([self.act_apply_redactions, self.act_clear_redactions])
+        self.redact_button.setMenu(redact_menu)
+        tools.addWidget(self.redact_button)
         tools.addSeparator()
         self.color_button = QToolButton()
         self.color_button.setToolTip("Colour for the current tool")
@@ -290,7 +315,9 @@ class MainWindow(QMainWindow):
         m = bar.addMenu("&Edit")
         m.addActions([self.act_undo, self.act_redo])
         m.addSeparator()
-        m.addActions([self.act_copy, self.act_delete])
+        m.addActions([self.act_copy, self.act_paste, self.act_delete])
+        m.addSeparator()
+        m.addAction(self.act_delete_page)
         m.addSeparator()
         m.addActions([self.act_find, self.act_find_next, self.act_find_prev])
         m.addSeparator()
@@ -305,6 +332,10 @@ class MainWindow(QMainWindow):
 
         m = bar.addMenu("&Annotate")
         m.addActions(list(self.tool_actions.values()))
+        m.addSeparator()
+        m.addAction(self.act_insert_image)
+        m.addSeparator()
+        m.addActions([self.act_apply_redactions, self.act_clear_redactions])
 
         m = bar.addMenu("&Sign")
         m.aboutToShow.connect(lambda menu=m: self._fill_sign_menu(menu))
@@ -339,6 +370,7 @@ class MainWindow(QMainWindow):
         self.act_save.setEnabled(has and view.pdf.modified)
         self.act_copy.setEnabled(has)
         self.act_delete.setEnabled(has)
+        self.act_delete_page.setEnabled(has and view.pdf.page_count > 1)
         for i, v in enumerate(self.views()):
             self.tabs.setTabText(i, ("● " if v.pdf.modified else "") + v.pdf.name)
             self.tabs.setTabToolTip(i, v.pdf.path)
@@ -409,6 +441,8 @@ class MainWindow(QMainWindow):
         view.pageChanged.connect(lambda p, v=view: self._page_changed(v, p))
         view.zoomChanged.connect(lambda _, v=view: self._zoom_changed(v))
         view.documentChanged.connect(lambda p, v=view: self._document_changed(v, p))
+        view.pagesChanged.connect(lambda v=view: self._pages_changed(v))
+        view.applyRedactionsRequested.connect(self.apply_redactions)
         view.toolChanged.connect(self._tool_changed_in_view)
         view.message.connect(lambda text: self.statusBar().showMessage(text, 6000))
         index = self.tabs.addTab(view, pdf.name)
@@ -473,6 +507,21 @@ class MainWindow(QMainWindow):
     def _save(self, view: PdfView, path: str) -> bool:
         view.commit_signature()
         pdf = view.pdf
+        pending = sum(pdf.redaction_marks().values())
+        if pending:  # a mark looks final to the hurried eye, and is anything but
+            self.tabs.setCurrentWidget(view)
+            marks = "1 redaction mark that has" if pending == 1 else f"{pending} redaction marks that have"
+            answer = self._ask(
+                "Redactions Not Applied",
+                f"“{pdf.name}” has {marks} not been applied. What is marked is still in the "
+                "document and anyone who opens the saved file can read it.",
+                ["Apply and Save", "Save With Marks", "Cancel"],
+            )
+            if answer == "Apply and Save":
+                if not self.apply_redactions(confirm=False):
+                    return False
+            elif answer != "Save With Marks":
+                return False
         if pdf.has_digital_signatures and pdf.path not in self._warned_signed:
             answer = QMessageBox.warning(
                 self,
@@ -537,8 +586,13 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, event) -> None:
         for url in event.mimeData().urls():
-            if url.isLocalFile():
-                self.open_file(url.toLocalFile())
+            if not url.isLocalFile():
+                continue
+            path = url.toLocalFile()
+            if self.view() is not None and images.is_image_file(path):
+                self._insert_image(images.from_file(path))  # a picture dropped onto the page
+            else:
+                self.open_file(path)
 
     def print_document(self) -> None:
         view = self.view()
@@ -583,6 +637,11 @@ class MainWindow(QMainWindow):
             self.sidebar.refresh(pno)
         self._sync()
 
+    def _pages_changed(self, view: PdfView) -> None:
+        if view is self.view():
+            self.sidebar.set_view(view)  # thumbnails, outline and comments all shift
+        self._sync()
+
     def _tool_changed_in_view(self, tool: str) -> None:
         self.tool = tool
         self.tool_actions[tool].setChecked(True)
@@ -601,6 +660,7 @@ class MainWindow(QMainWindow):
             "note": "Click where the sticky note should go",
             "text": "Click where the text should start",
             "ink": "Draw freehand on the page",
+            "redact": "Drag across text, or drag a box over anything else, to mark it for redaction",
         }
         if tool in hints:
             self.statusBar().showMessage(hints[tool] + " — Esc returns to Select", 6000)
@@ -677,6 +737,97 @@ class MainWindow(QMainWindow):
             self.settings.setValue("author", name.strip())
             for view in self.views():
                 view.pdf.author = name.strip()
+
+    # ---------------------------------------------------- pictures and pages
+    def _insert_image(self, picture) -> None:
+        view = self.view()
+        if view is None:
+            return
+        if picture is None:
+            self.statusBar().showMessage("That picture could not be read", 6000)
+            return
+        self.set_tool("select")
+        view.insert_image(*picture)
+        view.setFocus()
+
+    def paste(self) -> None:
+        if self.view() is None:
+            return
+        picture = images.from_mime(QGuiApplication.clipboard().mimeData())
+        if picture is None:
+            self.statusBar().showMessage("There is no picture on the clipboard to paste", 6000)
+            return
+        self._insert_image(picture)
+
+    def insert_image_dialog(self) -> None:
+        if self.view() is None:
+            return
+        folder = self.settings.value("last_image_dir", "") or QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.PicturesLocation
+        )
+        path, _ = QFileDialog.getOpenFileName(self, "Add Picture", folder, images.file_filter())
+        if path:
+            self.settings.setValue("last_image_dir", os.path.dirname(path))
+            self._insert_image(images.from_file(path))
+
+    def _ask(self, title: str, text: str, buttons: list[str]) -> str | None:
+        """A warning with custom buttons; the last one is the way out."""
+        box = QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.NoButton, self)
+        made = {}
+        for label in buttons:
+            last = label == buttons[-1]
+            role = QMessageBox.ButtonRole.RejectRole if last else QMessageBox.ButtonRole.AcceptRole
+            made[box.addButton(label, role)] = label
+            if last:
+                box.setEscapeButton(next(reversed(made)))
+                box.setDefaultButton(next(reversed(made)))
+        box.exec()
+        return made.get(box.clickedButton())
+
+    def apply_redactions(self, confirm: bool = True) -> bool:
+        view = self.view()
+        if view is None:
+            return False
+        marks = view.pdf.redaction_marks()
+        count = sum(marks.values())
+        if not count:
+            self.statusBar().showMessage(
+                "Nothing is marked for redaction — mark text or areas with the Redact tool first", 6000
+            )
+            return False
+        what = "the redaction mark" if count == 1 else f"the {count} redaction marks"
+        where = "" if len(marks) == 1 else f" on {len(marks)} pages"
+        if confirm and self._ask(
+            "Apply Redactions",
+            f"Remove everything under {what}{where}?\n\n"
+            "Marked text, the marked parts of images, and drawings, comments, pictures, links and "
+            "form fields that a mark touches are deleted from the document, not just covered.\n\n"
+            "You can undo this until you save. After saving it cannot be brought back.",
+            ["Redact", "Cancel"],
+        ) != "Redact":
+            return False
+        try:
+            view.apply_redactions()
+        except RedactionError as exc:
+            QMessageBox.critical(self, "Apply Redactions", str(exc))
+            return False
+        self.set_tool("select")
+        done = "1 redaction" if count == 1 else f"{count} redactions"
+        self.statusBar().showMessage(f"Applied {done} — save the document to make it permanent", 8000)
+        return True
+
+    def clear_redactions(self) -> None:
+        view = self.view()
+        if view is not None:
+            count = view.clear_redactions()
+            text = f"Removed {count} redaction mark{'s' if count != 1 else ''}" if count else "There are no redaction marks"
+            self.statusBar().showMessage(text, 6000)
+
+    def delete_page(self) -> None:
+        """Delete the pages selected in the Pages panel (or the one in view)."""
+        view = self.view()
+        if view is not None:
+            view.delete_pages(self.sidebar.selected_pages() or [view.current_page()])
 
     # ------------------------------------------------------------ signatures
     def _fill_sign_menu(self, menu: QMenu) -> None:

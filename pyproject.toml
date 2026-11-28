@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "marginalia-pdf"
-version = "0.1.0"
-description = "A PDF reader, annotator and signer for the Linux desktop"
+version = "0.3.0"
+description = "A PDF reader, annotator, redactor and signer for the Linux desktop"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
@@ -19,7 +19,7 @@ test = ["pytest>=8"]
 marginalia = "marginalia.app:main"
 
 [tool.setuptools]
-packages = ["marginalia"]
+packages = ["marginalia", "marginalia.data"]
 
 [tool.setuptools.package-data]
 marginalia = ["data/*"]
