@@ -168,3 +168,220 @@ def test_password_protected(tmp_path):
     check = pymupdf.open(path)
     assert check.needs_pass and check.authenticate("test-pw")
     assert len(list(check[0].annots())) == 1
+
+
+def test_picture_can_be_moved_resized_and_survives_save(pdf_path, picture):
+    from marginalia import images
+
+    data, size = images.encode(picture)
+    assert (size.width(), size.height()) == (200, 100)
+    pdf = PdfDocument(pdf_path)
+    xref = pdf.add_image(0, (100, 300, 300, 400), data)
+    assert pdf.annotations(0)[0]["type"] == "Stamp"
+    pix = pdf.render(0, 1.0)
+    assert pix.pixel(200, 350) == (255, 0, 0)  # the red block
+    assert pix.pixel(105, 305) == (255, 255, 255)  # its transparent surround shows the page
+    pdf.resize_annot(0, xref, (100, 300, 400, 450))
+    pdf.move_annot(0, xref, 20, 10)
+    assert pdf.annotations(0)[0]["rect"] == pytest.approx((120, 310, 420, 460), abs=0.5)
+    assert pdf.render(0, 1.0).pixel(270, 385) == (255, 0, 0)
+    pdf.undo()
+    pdf.undo()
+    assert pdf.annotations(0)[0]["rect"] == pytest.approx((100, 300, 300, 400), abs=0.5)
+    pdf.redo()
+    pdf.save()
+    assert reopen_types(pdf_path)[0] == ["Stamp"]
+    # It is still an adjustable picture after a save and a fresh open.
+    again = PdfDocument(pdf_path)
+    annot = again.annotations(0)[0]
+    assert annot["rect"] == pytest.approx((100, 300, 400, 450), abs=0.5)
+    again.resize_annot(0, annot["xref"], (100, 300, 200, 350))
+    assert again.render(0, 1.0).pixel(150, 325) == (255, 0, 0)
+    with pytest.raises(ValueError):
+        again.add_image(0, (0, 0, 50, 50), b"this is not a picture")
+    assert len(again.annotations(0)) == 1
+
+
+def test_delete_pages_undo_redo_and_save(pdf_path):
+    pdf = PdfDocument(pdf_path)
+    pdf.add_note(2, (100, 300), "on the last page", RED)
+
+    def numbers():
+        return [pdf.words(p)[1][4] for p in range(pdf.page_count)]
+
+    pdf.delete_pages([0, 1])
+    assert pdf.page_count == 1 and numbers() == ["3"] and len(pdf.sizes) == 1
+    assert pdf.annotations(0)[0]["content"] == "on the last page"
+    with pytest.raises(ValueError):
+        pdf.delete_pages([0])  # a PDF needs at least one page
+    pdf.undo()
+    assert numbers() == ["1", "2", "3"] and pdf.modified
+    assert [t[2] for t in pdf.toc()] == [1, 2, 3]
+    pdf.delete_pages([1])
+    assert numbers() == ["1", "3"]
+    pdf.undo()
+    pdf.redo()
+    pdf.save()
+    assert not pdf.modified and numbers() == ["1", "3"]
+    check = pymupdf.open(pdf_path)
+    assert check.page_count == 2 and len(list(check[1].annots())) == 1
+    check.close()
+
+
+def test_rotated_page_still_reads_after_a_page_before_it_is_deleted(tmp_path):
+    path = str(tmp_path / "mixed.pdf")
+    doc = pymupdf.open()
+    for n in range(3):
+        doc.new_page().insert_text((72, 90), f"Sheet{n + 1}", fontsize=20)
+    doc[2].set_rotation(90)
+    doc.save(path)
+    doc.close()
+    pdf = PdfDocument(path)
+    pdf.delete_pages([0])
+    assert [pdf.words(p)[0][4] for p in range(2)] == ["Sheet2", "Sheet3"]
+    assert pdf.search(1, "Sheet3") and not pdf.search(1, "Sheet2")
+
+
+def file_contains(path, needle: str) -> bool:
+    """Is *needle* anywhere in the file: raw bytes, any object or (decoded)
+    stream, or the text of any page?"""
+    with open(path, "rb") as fh:
+        found = needle.encode() in fh.read()
+    doc = pymupdf.open(path)
+    for xref in range(1, doc.xref_length()):
+        found = found or needle in doc.xref_object(xref)
+        if doc.xref_is_stream(xref):
+            found = found or needle.encode() in doc.xref_stream(xref)
+    found = found or any(needle in page.get_text() for page in doc)
+    doc.close()
+    return found
+
+
+@pytest.fixture
+def tight_pdf(tmp_path):
+    """Three lines set so tightly that their character boxes overlap, a
+    picture and a blue square."""
+    path = str(tmp_path / "tight.pdf")
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for i, line in enumerate(["Line one ALPHA here", "Line two SECRETWORD here", "Line three GAMMA here"]):
+        page.insert_text((72, 100 + i * 12), line, fontsize=12)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 100), False)
+    pix.set_rect(pix.irect, (0, 200, 0))
+    page.insert_image(pymupdf.Rect(72, 300, 272, 500), pixmap=pix)
+    page.draw_rect(pymupdf.Rect(400, 300, 450, 350), color=(0, 0, 1), fill=(0, 0, 1))
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def mark_word(pdf, text, pno=0):
+    w = next(w for w in pdf.words(pno) if w[4] == text)
+    mid = (w[1] + w[3]) / 2
+    rects, selected = pdf.text_selection(pno, (w[0] + 1, mid), (w[2] - 1, mid))
+    assert selected == text
+    return pdf.add_redaction(pno, rects, text=True), w
+
+
+def test_redacting_selected_text_removes_exactly_that_text(tight_pdf):
+    assert file_contains(tight_pdf, "SECRETWORD")  # the check below means something
+    pdf = PdfDocument(tight_pdf)
+    _, w = mark_word(pdf, "SECRETWORD")
+    assert [a["type"] for a in pdf.annotations(0)] == ["Redact"] and pdf.redaction_marks() == {0: 1}
+    # A mark alone removes nothing, and survives a save as a mark.
+    pdf.save()
+    assert file_contains(tight_pdf, "SECRETWORD") and pdf.redaction_marks() == {0: 1}
+    assert pdf.apply_redactions() == (1, 1)
+    assert pdf.redaction_marks() == {} and pdf.annotations(0) == []
+    words = [x[4] for x in pdf.words(0)]
+    assert "SECRETWORD" not in words
+    # the lines above and below overlap the marked one, yet lose nothing
+    assert words == ["Line", "one", "ALPHA", "here", "Line", "two", "here", "Line", "three", "GAMMA", "here"]
+    assert pdf.render(0, 1.0).pixel(int(w[0]) + 20, int((w[1] + w[3]) / 2)) == (0, 0, 0)  # the black bar
+    pdf.undo()
+    assert "SECRETWORD" in [x[4] for x in pdf.words(0)] and pdf.redaction_marks() == {0: 1}
+    pdf.redo()
+    pdf.save()
+    assert not file_contains(tight_pdf, "SECRETWORD")
+    assert file_contains(tight_pdf, "ALPHA") and file_contains(tight_pdf, "GAMMA")
+
+
+def test_redaction_box_removes_all_it_touches_and_what_sits_on_top(tmp_path, picture):
+    from marginalia import images
+
+    path = str(tmp_path / "form.pdf")
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "Account TEXT-SECRET ends here", fontsize=12)
+    page.insert_text((72, 600), "Unrelated closing line", fontsize=12)
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 100), False)
+    pix.set_rect(pix.irect, (0, 200, 0))
+    page.insert_image(pymupdf.Rect(72, 300, 272, 500), pixmap=pix)
+    page.insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(72, 120, 200, 140), "uri": "https://example.invalid/LINK-SECRET"})
+    field = pymupdf.Widget()
+    field.field_name, field.field_type = "id", pymupdf.PDF_WIDGET_TYPE_TEXT
+    field.rect, field.field_value = pymupdf.Rect(72, 150, 272, 170), "FIELD-SECRET"
+    page.add_widget(field)
+    doc.save(path)
+    doc.close()
+
+    pdf = PdfDocument(path)
+    pdf.add_note(0, (100, 200), "NOTE-SECRET", RED)
+    pdf.add_freetext(0, (100, 230), "FREE-SECRET", 12, RED)
+    pdf.add_image(0, (100, 260, 200, 310), images.encode(picture)[0])
+    pdf.add_note(0, (400, 700), "KEEP-NOTE", RED)
+    pdf.save()
+    secrets = ["TEXT-SECRET", "LINK-SECRET", "FIELD-SECRET", "NOTE-SECRET", "FREE-SECRET"]
+    assert all(file_contains(path, s) for s in secrets)
+
+    pdf.add_redaction(0, [(60, 80, 300, 460)])  # one box over the lot, and most of the image
+    assert pdf.apply_redactions() == (1, 1)
+    assert [a["content"] for a in pdf.annotations(0)] == ["KEEP-NOTE"]
+    assert not list(pdf.doc[0].widgets()) and not pdf.links(0)
+    assert [w[4] for w in pdf.words(0)] == ["Unrelated", "closing", "line"]
+    pix = pdf.render(0, 1.0)
+    assert pix.pixel(150, 400) == (0, 0, 0) and pix.pixel(150, 480) == (0, 200, 0)
+    pdf.save()
+    assert not any(file_contains(path, s) for s in secrets)
+    assert file_contains(path, "KEEP-NOTE") and file_contains(path, "Unrelated")
+    # the image itself was rewritten: its covered pixels are gone, not hidden
+    check = pymupdf.open(path)
+    stored = pymupdf.Pixmap(check, check[0].get_images()[0][0])
+    assert stored.pixel(50, 50)[:3] != (0, 200, 0) and stored.pixel(50, 95)[:3] == (0, 200, 0)
+    check.close()
+
+
+def test_redaction_that_cannot_be_verified_changes_nothing(tight_pdf, monkeypatch):
+    from marginalia.document import RedactionError
+
+    pdf = PdfDocument(tight_pdf)
+    mark_word(pdf, "SECRETWORD")
+    pdf.add_redaction(0, [(72, 300, 172, 400)])
+    real = PdfDocument._redact_pass
+
+    def lazy(page, items, images, graphics, text):  # an engine that leaves the text in place
+        real(page, items, images, graphics, pymupdf.PDF_REDACT_TEXT_NONE)
+
+    monkeypatch.setattr(PdfDocument, "_redact_pass", staticmethod(lazy))
+    position = pdf._pos
+    with pytest.raises(RedactionError):
+        pdf.apply_redactions()
+    monkeypatch.undo()
+    # rolled back completely: marks, text and picture are as they were
+    assert pdf._pos == position and pdf.redaction_marks() == {0: 2}
+    assert [a["type"] for a in pdf.annotations(0)] == ["Redact", "Redact"]
+    assert "SECRETWORD" in [w[4] for w in pdf.words(0)]
+    assert pdf.render(0, 1.0).pixel(100, 350) == (0, 200, 0) and not pdf.can_redo()
+    assert pdf.apply_redactions() == (2, 1)  # and the real thing still works afterwards
+    assert pdf.clear_redactions() == 0
+
+
+def test_clear_redaction_marks(tight_pdf):
+    pdf = PdfDocument(tight_pdf)
+    mark_word(pdf, "ALPHA")
+    pdf.add_redaction(0, [(72, 300, 172, 400)])
+    pdf.add_note(0, (300, 600), "stays", RED)
+    assert pdf.clear_redactions() == 2
+    assert [a["type"] for a in pdf.annotations(0)] == ["Text"] and pdf.apply_redactions() == (0, 0)
+    pdf.undo()
+    assert pdf.redaction_marks() == {0: 2}

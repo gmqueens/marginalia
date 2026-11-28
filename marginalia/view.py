@@ -1,12 +1,12 @@
-"""The page view: continuous scrolling, zoom, selection, annotation tools
-and interactive signature placement."""
+"""The page view: continuous scrolling, zoom, selection, annotation tools,
+pictures and interactive signature placement."""
 from __future__ import annotations
 
 import bisect
 import math
 from collections import OrderedDict
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -19,11 +19,11 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QAbstractScrollArea, QInputDialog, QMenu, QMessageBox
 
-from .document import MOVABLE, PdfDocument
+from .document import MOVABLE, RESIZABLE, PdfDocument
 
 MARKUP = ("highlight", "underline", "strikeout")
 SHAPES = ("rect", "ellipse", "line", "arrow")
-TOOLS = ("select",) + MARKUP + ("note", "text", "ink") + SHAPES
+TOOLS = ("select",) + MARKUP + ("note", "text", "ink") + SHAPES + ("redact",)
 
 DEFAULT_COLORS = {
     "highlight": "#ffe14d",
@@ -36,9 +36,18 @@ DEFAULT_COLORS = {
     "ellipse": "#e02424",
     "line": "#e02424",
     "arrow": "#e02424",
+    "redact": "#000000",
 }
 
 _Cur = Qt.CursorShape
+_HANDLE_CURSORS = {
+    "move": _Cur.SizeAllCursor,
+    "tl": _Cur.SizeFDiagCursor,
+    "br": _Cur.SizeFDiagCursor,
+    "tr": _Cur.SizeBDiagCursor,
+    "bl": _Cur.SizeBDiagCursor,
+}
+MIN_SIDE = 12.0  # points; nothing is resized smaller than this
 
 
 def pixmap_to_qimage(pix, dpr: float = 1.0) -> QImage:
@@ -52,6 +61,8 @@ class PdfView(QAbstractScrollArea):
     pageChanged = Signal(int)
     zoomChanged = Signal(float)
     documentChanged = Signal(int)  # page number, or -1 when anything may have changed
+    pagesChanged = Signal()  # pages were removed or brought back
+    applyRedactionsRequested = Signal()  # from a redaction mark's context menu
     toolChanged = Signal(str)
     message = Signal(str)
 
@@ -390,7 +401,6 @@ class PdfView(QAbstractScrollArea):
             self._schedule_render()
 
     def _paint_overlays(self, p: QPainter, pno: int, accent: QColor) -> None:
-        z = self.zoom
         p.setPen(Qt.PenStyle.NoPen)
         # search hits
         if self._search_text:
@@ -402,7 +412,7 @@ class PdfView(QAbstractScrollArea):
         if self._sel and self._sel["pno"] == pno:
             color = QColor(accent)
             color.setAlpha(90)
-            if self._drag and self._drag["kind"] == "text" and self.tool in MARKUP:
+            if self._drag and self._drag["kind"] == "text" and self.tool in MARKUP + ("redact",):
                 color = self._qcolor(self.tool)
                 color.setAlpha(120)
             p.setBrush(color)
@@ -423,25 +433,39 @@ class PdfView(QAbstractScrollArea):
             elif d["kind"] == "shape":
                 p.setPen(QPen(self._qcolor(self.tool), self.style["width"]))
                 a, b = QPointF(*d["a"]), QPointF(*d["b"])
-                if self.tool == "rect":
+                if self.tool == "redact":
+                    fill = self._qcolor("redact")
+                    fill.setAlpha(110)
+                    pen = QPen(QColor("#e02424"), 1.2)
+                    pen.setCosmetic(True)
+                    p.setPen(pen)
+                    p.setBrush(fill)
+                    p.drawRect(QRectF(a, b).normalized())
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                elif self.tool == "rect":
                     p.drawRect(QRectF(a, b).normalized())
                 elif self.tool == "ellipse":
                     p.drawEllipse(QRectF(a, b).normalized())
                 else:
                     p.drawLine(a, b)
-        # selected annotation
+        # selected annotation (following the mouse while it is moved or resized)
         if self._selected and self._selected[0] == pno:
-            rect = self._selected_rect()
-            if rect:
-                dx, dy = d["delta"] if d and d["kind"] == "move" else (0.0, 0.0)
+            annot = self._selected_annot()
+            if annot:
+                rect = QRectF(QPointF(*annot["rect"][:2]), QPointF(*annot["rect"][2:]))
+                resizable = annot["type"] in RESIZABLE
+                if d and d["kind"] in ("move", "resize"):
+                    rect = d["rect"]
+                    if d.get("img") is not None and rect != d["rect0"]:
+                        p.setOpacity(0.6)
+                        p.drawImage(rect, d["img"])
+                        p.setOpacity(1.0)
                 pen = QPen(accent, 1.5, Qt.PenStyle.DashLine)
                 pen.setCosmetic(True)
                 p.setPen(pen)
-                p.drawRect(
-                    QRectF(rect[0] + dx, rect[1] + dy, rect[2] - rect[0], rect[3] - rect[1]).adjusted(
-                        -2, -2, 2, 2
-                    )
-                )
+                p.drawRect(rect if resizable else rect.adjusted(-2, -2, 2, 2))
+                if resizable:
+                    self._paint_handles(p, rect, accent)
         # signature: ghost under the cursor, or placed and adjustable
         if self._pending_sig and self._hover and self._hover[0] == pno:
             p.setOpacity(0.55)
@@ -454,16 +478,15 @@ class PdfView(QAbstractScrollArea):
             pen.setCosmetic(True)
             p.setPen(pen)
             p.drawRect(f["rect"])
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(accent)
-            h = 4.5 / z
-            for corner in (
-                f["rect"].topLeft(),
-                f["rect"].topRight(),
-                f["rect"].bottomLeft(),
-                f["rect"].bottomRight(),
-            ):
-                p.drawRect(QRectF(corner.x() - h, corner.y() - h, 2 * h, 2 * h))
+            self._paint_handles(p, f["rect"], accent)
+
+    def _paint_handles(self, p: QPainter, rect: QRectF, accent: QColor) -> None:
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(accent)
+        h = 4.5 / self.zoom
+        for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
+            p.drawRect(QRectF(corner.x() - h, corner.y() - h, 2 * h, 2 * h))
+        p.setBrush(Qt.BrushStyle.NoBrush)
 
     # ---------------------------------------------------------------- tools
     def set_tool(self, tool: str) -> None:
@@ -479,7 +502,7 @@ class PdfView(QAbstractScrollArea):
 
     def _update_cursor(self, shape=None) -> None:
         if shape is None:
-            if self._pending_sig or self.tool in SHAPES + ("ink", "note", "text"):
+            if self._pending_sig or self.tool in SHAPES + ("ink", "note", "text", "redact"):
                 shape = _Cur.CrossCursor
             elif self.tool in MARKUP:
                 shape = _Cur.IBeamCursor
@@ -497,14 +520,86 @@ class PdfView(QAbstractScrollArea):
             self._selected = sel
             self.viewport().update()
 
-    def _selected_rect(self):
+    def _selected_annot(self) -> dict | None:
         if not self._selected:
             return None
         pno, xref = self._selected
+        if pno >= self.pdf.page_count:
+            return None
         for a in self.pdf.annotations(pno):
             if a["xref"] == xref:
-                return a["rect"]
+                return a
         return None
+
+    def _selected_rect(self):
+        annot = self._selected_annot()
+        return annot["rect"] if annot else None
+
+    # ------------------------------------------------- moving and resizing
+    def _handle_hit(self, pno: int, rect: QRectF, pos: QPointF) -> str | None:
+        """Which part of a rectangle on page *pno* is under viewport *pos*:
+        a corner ("tl", "tr", "bl", "br"), the inside ("move") or nothing."""
+        r = self._page_rect_to_viewport(pno, (rect.left(), rect.top(), rect.right(), rect.bottom()))
+        corners = {
+            "tl": r.topLeft(),
+            "tr": r.topRight(),
+            "bl": r.bottomLeft(),
+            "br": r.bottomRight(),
+        }
+        for name, corner in corners.items():
+            if (pos - corner).manhattanLength() <= 12:
+                return name
+        return "move" if r.contains(pos) else None
+
+    def _moved(self, pno: int, r0: QRectF, dx: float, dy: float) -> QRectF:
+        """*r0* shifted by (dx, dy), kept on the page."""
+        pw, ph = self.pdf.sizes[pno]
+        x = min(max(r0.left() + dx, 0.0), max(0.0, pw - r0.width()))
+        y = min(max(r0.top() + dy, 0.0), max(0.0, ph - r0.height()))
+        return QRectF(x, y, r0.width(), r0.height())
+
+    def _resized(self, pno: int, r0: QRectF, mode: str, pt) -> QRectF:
+        """*r0* with corner *mode* dragged to *pt*: the opposite corner stays
+        put, the proportions are kept and the result stays on the page."""
+        pw, ph = self.pdf.sizes[pno]
+        aspect = r0.width() / max(r0.height(), 1e-6)
+        left, top = mode in ("tl", "bl"), mode in ("tl", "tr")
+        anchor_x = r0.right() if left else r0.left()
+        anchor_y = r0.bottom() if top else r0.top()
+        room_x = anchor_x if left else pw - anchor_x
+        room_y = anchor_y if top else ph - anchor_y
+        width = max(abs(pt[0] - anchor_x), abs(pt[1] - anchor_y) * aspect)
+        width = min(width, room_x, room_y * aspect)
+        width = max(width, MIN_SIDE, MIN_SIDE * aspect)
+        height = width / aspect
+        x = anchor_x - width if left else anchor_x
+        y = anchor_y - height if top else anchor_y
+        return QRectF(x, y, width, height)
+
+    def _snapshot(self, pno: int, rect: QRectF) -> QImage | None:
+        """What is currently drawn in *rect*, to preview a move or resize."""
+        entry = self._cache.get(pno)
+        if entry is None:
+            return None
+        img = entry[0]
+        s = img.width() / max(self.pdf.sizes[pno][0], 1e-6)
+        area = QRect(
+            int(rect.left() * s), int(rect.top() * s), math.ceil(rect.width() * s), math.ceil(rect.height() * s)
+        ).intersected(img.rect())
+        return img.copy(area) if not area.isEmpty() else None
+
+    def _begin_annot_drag(self, kind: str, pno: int, annot: dict, pt, mode: str = "move") -> None:
+        rect = QRectF(QPointF(*annot["rect"][:2]), QPointF(*annot["rect"][2:]))
+        self._drag = {
+            "kind": kind,
+            "mode": mode,
+            "pno": pno,
+            "xref": annot["xref"],
+            "start": pt,
+            "rect0": rect,
+            "rect": QRectF(rect),
+            "img": self._snapshot(pno, rect) if annot["type"] in RESIZABLE else None,
+        }
 
     def selected_text(self) -> str:
         return self._sel["text"] if self._sel else ""
@@ -544,6 +639,16 @@ class PdfView(QAbstractScrollArea):
             if hit:
                 self._place_signature(*hit)
             return
+        if self.tool == "select":  # a corner handle of the selected picture
+            annot = self._selected_annot()
+            if annot and annot["type"] in RESIZABLE:
+                pno = self._selected[0]
+                rect = QRectF(QPointF(*annot["rect"][:2]), QPointF(*annot["rect"][2:]))
+                mode = self._handle_hit(pno, rect, pos)
+                if mode and mode != "move":
+                    pt = self._to_page(pos, pno, clamp=True)[1]
+                    self._begin_annot_drag("resize", pno, annot, pt, mode)
+                    return
         if not hit:
             self._clear_selection()
             self._select_annot(None)
@@ -560,13 +665,7 @@ class PdfView(QAbstractScrollArea):
                 self._clear_selection()
                 self._select_annot((pno, annot["xref"]))
                 if annot["type"] in MOVABLE:
-                    self._drag = {
-                        "kind": "move",
-                        "pno": pno,
-                        "xref": annot["xref"],
-                        "start": pt,
-                        "delta": (0.0, 0.0),
-                    }
+                    self._begin_annot_drag("move", pno, annot, pt)
                 return
             self._select_annot(None)
             self._clear_selection()
@@ -574,6 +673,12 @@ class PdfView(QAbstractScrollArea):
         elif tool in MARKUP:
             self._clear_selection()
             self._drag = {"kind": "text", "pno": pno, "a": pt, "press": pos, "moved": False}
+        elif tool == "redact":
+            self._clear_selection()
+            if self.pdf.word_at(pno, pt) is not None:  # starting on text: mark the text
+                self._drag = {"kind": "text", "pno": pno, "a": pt, "press": pos, "moved": False}
+            else:  # starting anywhere else: draw a box
+                self._drag = {"kind": "shape", "pno": pno, "a": pt, "b": pt}
         elif tool == "ink":
             self._drag = {"kind": "ink", "pno": pno, "pts": [pt]}
         elif tool in SHAPES:
@@ -607,7 +712,9 @@ class PdfView(QAbstractScrollArea):
         elif kind == "shape":
             d["b"] = pt
         elif kind == "move":
-            d["delta"] = (pt[0] - d["start"][0], pt[1] - d["start"][1])
+            d["rect"] = self._moved(pno, d["rect0"], pt[0] - d["start"][0], pt[1] - d["start"][1])
+        elif kind == "resize":
+            d["rect"] = self._resized(pno, d["rect0"], d["mode"], pt)
         elif kind == "float":
             self._drag_float(d, pt)
         self.viewport().update()
@@ -624,21 +731,32 @@ class PdfView(QAbstractScrollArea):
         if kind == "text":
             if self.tool in MARKUP and self._sel:
                 self.markup_selection(self.tool)
+            elif self.tool == "redact" and self._sel:
+                self.redact_selection()
         elif kind == "ink":
             if len(d["pts"]) > 1:
                 self.pdf.add_ink(pno, [d["pts"]], self._rgb("ink"), self.style["width"])
                 self._edited(pno)
         elif kind == "shape":
             a, b = d["a"], d["b"]
-            if abs(a[0] - b[0]) + abs(a[1] - b[1]) > 4:
+            if self.tool == "redact":
+                if abs(a[0] - b[0]) > 2 and abs(a[1] - b[1]) > 2:
+                    box = (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+                    self._mark_redaction(pno, [box], text=False)
+            elif abs(a[0] - b[0]) + abs(a[1] - b[1]) > 4:
                 self.pdf.add_shape(pno, self.tool, a, b, self._rgb(self.tool), self.style["width"])
                 self._edited(pno)
         elif kind == "click":
             self._add_text_at(pno, d["a"])
         elif kind == "move":
-            dx, dy = d["delta"]
+            dx, dy = d["rect"].left() - d["rect0"].left(), d["rect"].top() - d["rect0"].top()
             if abs(dx) + abs(dy) > 0.5:
                 self.pdf.move_annot(pno, d["xref"], dx, dy)
+                self._edited(pno)
+        elif kind == "resize":
+            r, r0 = d["rect"], d["rect0"]
+            if abs(r.width() - r0.width()) + abs(r.height() - r0.height()) > 0.5:
+                self.pdf.resize_annot(pno, d["xref"], (r.left(), r.top(), r.right(), r.bottom()))
                 self._edited(pno)
         self.viewport().update()
 
@@ -653,7 +771,8 @@ class PdfView(QAbstractScrollArea):
         if annot:
             self._drag = None
             self._select_annot((pno, annot["xref"]))
-            self.edit_selected_annot()
+            if annot["type"] not in RESIZABLE and annot["type"] != "Redact":  # nothing to edit there
+                self.edit_selected_annot()
             return
         index = self.pdf.word_at(pno, pt)
         if index is not None:
@@ -669,15 +788,18 @@ class PdfView(QAbstractScrollArea):
             self.viewport().update()
             return
         if self._float:
-            mode = self._float_hit(pos)
-            shape = {
-                "move": _Cur.SizeAllCursor,
-                "tl": _Cur.SizeFDiagCursor,
-                "br": _Cur.SizeFDiagCursor,
-                "tr": _Cur.SizeBDiagCursor,
-                "bl": _Cur.SizeBDiagCursor,
-            }.get(mode, _Cur.ArrowCursor)
-            self._update_cursor(shape)
+            self._update_cursor(_HANDLE_CURSORS.get(self._float_hit(pos), _Cur.ArrowCursor))
+            return
+        if self.tool == "select":
+            annot = self._selected_annot()
+            if annot and annot["type"] in MOVABLE:
+                rect = QRectF(QPointF(*annot["rect"][:2]), QPointF(*annot["rect"][2:]))
+                mode = self._handle_hit(self._selected[0], rect, pos)
+                if mode and (mode == "move" or annot["type"] in RESIZABLE):
+                    self._update_cursor(_HANDLE_CURSORS[mode])
+                    return
+        if self.tool == "redact" and hit and self.pdf.word_at(*hit) is not None:
+            self._update_cursor(_Cur.IBeamCursor)
             return
         if self.tool != "select" or not hit:
             self._update_cursor()
@@ -754,7 +876,11 @@ class PdfView(QAbstractScrollArea):
         hit = self._to_page(QPointF(event.pos()))
         annot = self.pdf.annot_at(*hit) if hit and not self._sel else None
         menu = QMenu(self)
-        if annot:
+        if annot and annot["type"] == "Redact":
+            self._select_annot((hit[0], annot["xref"]))
+            menu.addAction("Apply Redactions…", self.applyRedactionsRequested.emit)
+            menu.addAction("Remove This Mark", self.delete_selected_annot)
+        elif annot:
             self._select_annot((hit[0], annot["xref"]))
             menu.addAction("Edit Note…", self.edit_selected_annot)
             menu.addAction("Delete", self.delete_selected_annot)
@@ -764,6 +890,8 @@ class PdfView(QAbstractScrollArea):
             menu.addAction("Highlight", lambda: self.markup_selection("highlight"))
             menu.addAction("Underline", lambda: self.markup_selection("underline"))
             menu.addAction("Strikethrough", lambda: self.markup_selection("strikeout"))
+            menu.addSeparator()
+            menu.addAction("Mark for Redaction", self.redact_selection)
         else:
             return
         menu.exec(event.globalPos())
@@ -780,6 +908,40 @@ class PdfView(QAbstractScrollArea):
         sel, self._sel = self._sel, None
         self.pdf.add_markup(sel["pno"], kind, sel["rects"], self._rgb(kind))
         self._edited(sel["pno"])
+
+    # ------------------------------------------------------------ redaction
+    def _mark_redaction(self, pno: int, rects: list, text: bool) -> None:
+        self.pdf.add_redaction(pno, rects, self._rgb("redact"), text=text)
+        self._edited(pno)
+        self.message.emit("Marked for redaction — nothing is removed until you choose Apply Redactions")
+
+    def redact_selection(self) -> None:
+        """Mark the selected text for redaction."""
+        if self._sel:
+            sel, self._sel = self._sel, None
+            self._mark_redaction(sel["pno"], sel["rects"], text=True)
+
+    def _content_changed(self) -> None:
+        """Text may have gone anywhere in the document."""
+        self._selected = self._sel = None
+        self._hits, self._hit = {}, None
+        self._invalidate()
+        self.documentChanged.emit(-1)
+
+    def apply_redactions(self) -> tuple[int, int]:
+        """Remove everything under the redaction marks: (marks, pages).
+        Raises RedactionError, leaving the document untouched, if it cannot."""
+        self.cancel_signature()
+        done = self.pdf.apply_redactions()
+        if done[0]:
+            self._content_changed()
+        return done
+
+    def clear_redactions(self) -> int:
+        count = self.pdf.clear_redactions()
+        if count:
+            self._content_changed()
+        return count
 
     def _add_text_at(self, pno: int, pt) -> None:
         if self.tool == "note":
@@ -823,18 +985,82 @@ class PdfView(QAbstractScrollArea):
         self.viewport().update()
 
     def undo(self) -> None:
+        count = self.pdf.page_count
         if self.pdf.undo():
-            self._after_history()
+            self._after_history(count)
 
     def redo(self) -> None:
+        count = self.pdf.page_count
         if self.pdf.redo():
-            self._after_history()
+            self._after_history(count)
 
-    def _after_history(self) -> None:
-        self._selected = None
-        self._sel = None
-        self._invalidate()
-        self.documentChanged.emit(-1)
+    def _after_history(self, count: int) -> None:
+        if self.pdf.page_count != count:  # a page deletion was undone or redone
+            self._pages_changed()
+            return
+        self._content_changed()
+
+    # ---------------------------------------------------------------- pages
+    def delete_pages(self, pnos) -> bool:
+        """Remove pages (0-based numbers); undoable until the next save."""
+        count = self.pdf.page_count
+        pnos = sorted({p for p in pnos if 0 <= p < count})
+        if not pnos:
+            return False
+        if len(pnos) >= count:
+            self.message.emit("A PDF needs at least one page, so not every page can be deleted")
+            return False
+        self.pdf.delete_pages(pnos)
+        self._pages_changed(goto=min(pnos[0], self.pdf.page_count - 1))
+        what = f"page {pnos[0] + 1}" if len(pnos) == 1 else f"{len(pnos)} pages"
+        self.message.emit(f"Deleted {what} — Undo (Ctrl+Z) brings it back until you save")
+        return True
+
+    def _pages_changed(self, goto: int | None = None) -> None:
+        """The number of pages changed: forget everything keyed by page number."""
+        self.cancel_signature()
+        self._drag = self._sel = self._selected = self._hover = None
+        self._cache.clear()
+        self._cache_bytes = 0
+        self._tiles.clear()
+        self._hits, self._hit = {}, None
+        self._relayout()
+        if self.zoom_mode == "width":
+            self.fit_width()
+        elif self.zoom_mode == "page":
+            self.fit_page()
+        if goto is not None:
+            self.goto_page(goto)
+        self._page = self.current_page()
+        self._schedule_render()
+        self.viewport().update()
+        self.pagesChanged.emit()
+
+    # ------------------------------------------------------------- pictures
+    def insert_image(self, data: bytes, size: QSize) -> bool:
+        """Put a picture on the page in view, selected and ready to adjust."""
+        if not self._rects or size.isEmpty():
+            return False
+        self.cancel_signature()
+        self.set_tool("select")
+        self._clear_selection()
+        pno = self.current_page()
+        pw, ph = self.pdf.sizes[pno]
+        # Natural size at 96 dpi, but never more than a good part of the page.
+        scale = min(72.0 / 96.0, pw * 0.6 / size.width(), ph * 0.5 / size.height())
+        w, h = size.width() * scale, size.height() * scale
+        clip = self._visible_clip(pno)
+        centre = clip.center() if clip.width() > 1 and clip.height() > 1 else QPointF(pw / 2, ph / 2)
+        rect = self._moved(pno, QRectF(centre.x() - w / 2, centre.y() - h / 2, w, h), 0.0, 0.0)
+        try:
+            xref = self.pdf.add_image(pno, (rect.left(), rect.top(), rect.right(), rect.bottom()), data)
+        except Exception as exc:
+            self.message.emit(f"That picture could not be added ({exc})")
+            return False
+        self._edited(pno)
+        self._select_annot((pno, xref))
+        self.message.emit("Drag the picture to move it, drag a corner to resize, Delete removes it")
+        return True
 
     def reload(self) -> None:
         """Call after the document was saved (it is re-read from disk)."""
@@ -889,39 +1115,14 @@ class PdfView(QAbstractScrollArea):
         self.message.emit("Drag to move, drag a corner to resize — Enter applies, Esc cancels")
 
     def _float_hit(self, pos: QPointF) -> str | None:
-        f = self._float
-        r = self._page_rect_to_viewport(
-            f["pno"], (f["rect"].left(), f["rect"].top(), f["rect"].right(), f["rect"].bottom())
-        )
-        corners = {
-            "tl": r.topLeft(),
-            "tr": r.topRight(),
-            "bl": r.bottomLeft(),
-            "br": r.bottomRight(),
-        }
-        for name, corner in corners.items():
-            if (pos - corner).manhattanLength() <= 12:
-                return name
-        return "move" if r.contains(pos) else None
+        return self._handle_hit(self._float["pno"], self._float["rect"], pos)
 
     def _drag_float(self, d: dict, pt) -> None:
-        r0: QRectF = d["rect0"]
-        pw, ph = self.pdf.sizes[d["pno"]]
-        dx, dy = pt[0] - d["start"][0], pt[1] - d["start"][1]
         if d["mode"] == "move":
-            x = min(max(r0.left() + dx, 0.0), pw - r0.width())
-            y = min(max(r0.top() + dy, 0.0), ph - r0.height())
-            self._float["rect"] = QRectF(x, y, r0.width(), r0.height())
-            return
-        aspect = r0.width() / r0.height()
-        left, top = d["mode"] in ("tl", "bl"), d["mode"] in ("tl", "tr")
-        anchor_x = r0.right() if left else r0.left()
-        anchor_y = r0.bottom() if top else r0.top()
-        width = max(abs(pt[0] - anchor_x), abs(pt[1] - anchor_y) * aspect, 24.0)
-        height = width / aspect
-        x = anchor_x - width if left else anchor_x
-        y = anchor_y - height if top else anchor_y
-        self._float["rect"] = QRectF(x, y, width, height)
+            dx, dy = pt[0] - d["start"][0], pt[1] - d["start"][1]
+            self._float["rect"] = self._moved(d["pno"], d["rect0"], dx, dy)
+        else:
+            self._float["rect"] = self._resized(d["pno"], d["rect0"], d["mode"], pt)
 
     def commit_signature(self) -> None:
         f, self._float = self._float, None

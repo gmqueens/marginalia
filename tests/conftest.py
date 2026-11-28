@@ -46,3 +46,17 @@ def signature_png():
         for dy in range(4):
             pix.set_pixel(x, 40 + dy, (10, 30, 120, 255))
     return pix.tobytes("png")
+
+
+@pytest.fixture
+def picture(qapp):
+    """A 200x100 picture: a red block on a transparent background."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QImage, QPainter
+
+    img = QImage(200, 100, QImage.Format.Format_ARGB32)
+    img.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(img)
+    painter.fillRect(50, 20, 100, 60, QColor("red"))
+    painter.end()
+    return img

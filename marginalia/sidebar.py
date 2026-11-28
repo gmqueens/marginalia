@@ -3,10 +3,20 @@ from __future__ import annotations
 
 from collections import deque
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QItemSelectionModel, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QPixmap
-from PySide6.QtWidgets import QListView, QListWidget, QListWidgetItem, QTabWidget, QTreeWidget, QTreeWidgetItem
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QListView,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
+)
 
+from .icons import icon
 from .view import PdfView, pixmap_to_qimage
 
 THUMB_WIDTH = 132
@@ -19,6 +29,8 @@ KIND_NAMES = {
     "Square": "Rectangle",
     "Circle": "Ellipse",
     "Ink": "Drawing",
+    "Stamp": "Picture",
+    "Redact": "Redaction mark",
 }
 
 
@@ -28,6 +40,7 @@ class Sidebar(QTabWidget):
         self.view: PdfView | None = None
         self._queue: deque[int] = deque()
         self._annots: dict[int, list] | None = None  # None = not scanned yet
+        self._choosing = False  # a thumbnail click is scrolling the view
 
         self.thumbs = QListWidget()
         self.thumbs.setViewMode(QListView.ViewMode.IconMode)
@@ -35,6 +48,11 @@ class Sidebar(QTabWidget):
         self.thumbs.setResizeMode(QListView.ResizeMode.Adjust)
         self.thumbs.setSpacing(10)
         self.thumbs.setIconSize(QSize(THUMB_WIDTH, int(THUMB_WIDTH * 1.42)))
+        # Several pages can be selected (Ctrl/Shift+click) and deleted together.
+        self.thumbs.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.thumbs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.thumbs.customContextMenuRequested.connect(self._thumb_menu)
+        self.thumbs.installEventFilter(self)
         self.thumbs.currentRowChanged.connect(self._thumb_chosen)
 
         self.outline = QTreeWidget()
@@ -100,8 +118,14 @@ class Sidebar(QTabWidget):
             self._build_comments()
 
     def set_current_page(self, pno: int) -> None:
+        """The view scrolled to another page: move the highlight along."""
+        if self._choosing:
+            return  # the scrolling was caused by a click in here
         self.thumbs.blockSignals(True)
-        self.thumbs.setCurrentRow(pno)
+        if len(self.thumbs.selectedItems()) > 1:  # keep a multi-page selection intact
+            self.thumbs.setCurrentRow(pno, QItemSelectionModel.SelectionFlag.NoUpdate)
+        else:
+            self.thumbs.setCurrentRow(pno)
         self.thumbs.blockSignals(False)
 
     # ----------------------------------------------------------- thumbnails
@@ -124,7 +148,42 @@ class Sidebar(QTabWidget):
 
     def _thumb_chosen(self, row: int) -> None:
         if self.view is not None and row >= 0:
-            self.view.goto_page(row)
+            self._choosing = True
+            try:
+                self.view.goto_page(row)
+            finally:
+                self._choosing = False
+
+    # ------------------------------------------------------- deleting pages
+    def selected_pages(self) -> list[int]:
+        return sorted(self.thumbs.row(item) for item in self.thumbs.selectedItems())
+
+    def delete_selected_pages(self) -> None:
+        if self.view is not None:
+            self.view.delete_pages(self.selected_pages())
+
+    def _thumb_menu(self, pos: QPoint) -> None:
+        item = self.thumbs.itemAt(pos)
+        if item is None or self.view is None:
+            return
+        if not item.isSelected():
+            self.thumbs.setCurrentItem(item)
+        count = len(self.selected_pages())
+        menu = QMenu(self.thumbs)
+        label = "Delete Page" if count == 1 else f"Delete {count} Pages"
+        action = menu.addAction(icon("trash"), label, self.delete_selected_pages)
+        action.setEnabled(count < self.view.pdf.page_count)
+        menu.exec(self.thumbs.viewport().mapToGlobal(pos))
+
+    def eventFilter(self, watched, event) -> bool:
+        if (
+            watched is self.thumbs
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace)
+        ):
+            self.delete_selected_pages()
+            return True
+        return super().eventFilter(watched, event)
 
     # -------------------------------------------------------------- outline
     def _build_outline(self) -> None:
@@ -132,6 +191,8 @@ class Sidebar(QTabWidget):
         for level, title, page, *_ in self.view.pdf.toc():
             item = QTreeWidgetItem([title])
             item.setData(0, Qt.ItemDataRole.UserRole, page - 1)
+            if page < 1:  # its page was deleted
+                item.setDisabled(True)
             parent = parents.get(level - 1)
             if parent is not None:
                 parent.addChild(item)
