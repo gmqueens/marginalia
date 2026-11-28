@@ -76,5 +76,12 @@ Middle-button drag pans the page.
   history ends at each save.
 - Saving changes to a PDF that already carries a certificate-based signature
   invalidates that signature; Marginalia warns before doing so.
-- PyMuPDF is licensed under the AGPL-3.0 (or a commercial licence from
-  Artifex). Keep that in mind if you distribute this application.
+
+## Licence
+
+Marginalia is free software, released under the GNU Affero General Public
+License, version 3 or (at your option) any later version. See
+[LICENSE](LICENSE). It comes with no warranty.
+
+It builds on PyMuPDF (AGPL-3.0, or a commercial licence from Artifex) and
+PySide6 / Qt for Python (LGPL-3.0).
