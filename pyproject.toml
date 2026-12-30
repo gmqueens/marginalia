@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "marginalia-pdf"
-version = "0.3.0"
+version = "0.4.0"
 description = "A PDF reader, annotator, redactor and signer for the Linux desktop"
 readme = "README.md"
 license = "AGPL-3.0-or-later"

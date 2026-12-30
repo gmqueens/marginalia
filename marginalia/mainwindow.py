@@ -154,6 +154,7 @@ class MainWindow(QMainWindow):
         self.act_undo = a("&Undo", lambda: self._with_view(PdfView.undo), Std.Undo, "undo")
         self.act_redo = a("&Redo", lambda: self._with_view(PdfView.redo), "Ctrl+Shift+Z", "redo")
         self.act_copy = a("&Copy", lambda: self._with_view(PdfView.copy_selection), Std.Copy)
+        self.act_select_all = a("Select &All", lambda: self._with_view(PdfView.select_all), Std.SelectAll)
         self.act_paste = a("&Paste Picture", self.paste, Std.Paste)
         self.act_insert_image = a(
             "&Picture…", self.insert_image_dialog, "I", "image", "Add a picture from a file (I)"
@@ -196,7 +197,7 @@ class MainWindow(QMainWindow):
             self.act_save, self.act_save_as, self.act_print, self.act_close, self.act_find,
             self.act_find_next, self.act_find_prev, self.act_zoom_in, self.act_zoom_out,
             self.act_actual, self.act_fit_width, self.act_fit_page, self.act_prev, self.act_next,
-            self.act_sign, self.act_paste, self.act_insert_image, self.act_apply_redactions,
+            self.act_sign, self.act_select_all, self.act_paste, self.act_insert_image, self.act_apply_redactions,
             self.act_clear_redactions, *self.tool_actions.values(),
         ]  # fmt: skip
 
@@ -315,7 +316,7 @@ class MainWindow(QMainWindow):
         m = bar.addMenu("&Edit")
         m.addActions([self.act_undo, self.act_redo])
         m.addSeparator()
-        m.addActions([self.act_copy, self.act_paste, self.act_delete])
+        m.addActions([self.act_select_all, self.act_copy, self.act_paste, self.act_delete])
         m.addSeparator()
         m.addAction(self.act_delete_page)
         m.addSeparator()

@@ -9,6 +9,10 @@ A PDF reader, annotator, redactor and signer for the Linux desktop. Built with Q
 - Continuous scrolling, tabs, page thumbnails, document outline
 - Zoom with Ctrl+scroll, touchpad pinch, fit width / fit page; crisp on HiDPI
 - Search across the document, select and copy text, follow links
+- Select text over as many pages as you like: drag past the top or bottom edge and the
+  view scrolls along, turn the mouse wheel while holding the button, or click where the
+  selection should start, scroll, and Shift+click where it should end. Ctrl+A selects
+  all the text in the document
 - Remembers the page you were on in each file; opens password-protected PDFs
 - Print through the system print dialog
 
@@ -74,6 +78,8 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[test]"
 | Open / Save / Save As / Print | Ctrl+O / Ctrl+S / Ctrl+Shift+S / Ctrl+P |
 | Undo / Redo | Ctrl+Z / Ctrl+Shift+Z |
 | Find, next, previous | Ctrl+F, F3, Shift+F3 |
+| Select all text / copy the selection | Ctrl+A / Ctrl+C |
+| Extend the selection to the mouse | Shift+click |
 | Zoom in / out / actual / fit width / fit page | Ctrl+= / Ctrl+- / Ctrl+0 / Ctrl+1 / Ctrl+2 |
 | Select, Highlight, Underline, Strikethrough | V, H, U, K |
 | Note, Text, Draw | N, T, D |
