@@ -67,6 +67,7 @@ class PdfDocument:
             self._journal = False
         self._reader = None  # pristine second handle, see _text_page()
         self._reader_pages: dict[int, int] = {}  # page xref -> page number in it
+        self._batching = False  # inside batch(): edits join one undo step
         self._pos = 0  # number of applied operations
         self._saved = 0  # value of _pos at the last save
         self._words: dict[int, list] = {}
@@ -205,7 +206,10 @@ class PdfDocument:
         ia, ib = self.nearest_word(pno, a), self.nearest_word(pno, b)
         if ia is None or ib is None:
             return [], ""
-        lo, hi = sorted((ia, ib))
+        return self._lines(pno, *sorted((ia, ib)))
+
+    def _lines(self, pno: int, lo: int, hi: int) -> tuple[list, str]:
+        """Words *lo* to *hi* of a page as one rectangle per line, plus their text."""
         lines: list = []
         for w in self.words(pno)[lo : hi + 1]:
             key = (w[5], w[6])
@@ -219,6 +223,53 @@ class PdfDocument:
         rects = [tuple(ln[1]) for ln in lines]
         text = "\n".join(" ".join(ln[2]) for ln in lines)
         return rects, text
+
+    # A selection that may run over several pages is a pair of positions,
+    # each a (page, word index); the text between them, inclusive, is selected.
+    def word_position(self, pno: int, pt) -> tuple[int, int]:
+        """The position of the word nearest to a point on a page."""
+        index = self.nearest_word(pno, pt)
+        return (pno, 0 if index is None else index)
+
+    def page_end(self, pno: int) -> tuple[int, int]:
+        """The position of the last word on a page."""
+        return (pno, max(0, len(self.words(pno)) - 1))
+
+    def text_bounds(self) -> tuple | None:
+        """Positions of the first and the last word in the document, or None
+        if it has no text at all (a scan without a text layer, say)."""
+        pages = range(self.page_count)
+        first = next((p for p in pages if self.words(p)), None)
+        if first is None:
+            return None
+        last = next(p for p in reversed(pages) if self.words(p))
+        return (first, 0), self.page_end(last)
+
+    def _range_slice(self, start, end, pno: int) -> tuple[int, int] | None:
+        if not start[0] <= pno <= end[0]:
+            return None
+        count = len(self.words(pno))
+        lo = start[1] if pno == start[0] else 0
+        hi = min(end[1] if pno == end[0] else count - 1, count - 1)
+        return (lo, hi) if lo <= hi else None
+
+    def range_rects(self, start, end, pno: int) -> list:
+        """Line rectangles of the part of a selection that lies on page *pno*."""
+        part = self._range_slice(start, end, pno)
+        return self._lines(pno, *part)[0] if part else []
+
+    def range_spans(self, start, end) -> list:
+        """A selection as [(page, line rectangles)], pages without any left out."""
+        spans = ((pno, self.range_rects(start, end, pno)) for pno in range(start[0], end[0] + 1))
+        return [(pno, rects) for pno, rects in spans if rects]
+
+    def range_text(self, start, end) -> str:
+        parts = []
+        for pno in range(start[0], end[0] + 1):
+            part = self._range_slice(start, end, pno)
+            if part:
+                parts.append(self._lines(pno, *part)[1])
+        return "\n".join(parts)
 
     # ---------------------------------------------------------- annotations
     def annotations(self, pno: int) -> list[dict]:
@@ -251,8 +302,24 @@ class PdfDocument:
 
     # --------------------------------------------------------------- editing
     @contextmanager
+    def batch(self, name: str):
+        """Make every edit inside the block one single undoable step."""
+        if self._batching:
+            yield
+            return
+        with self._journal_op(name):
+            self._batching = True
+            try:
+                yield
+            finally:
+                self._batching = False
+
+    @contextmanager
     def _journal_op(self, name: str):
         """Run one undoable edit of any kind."""
+        if self._batching:  # part of a bigger step that is already open
+            yield
+            return
         if self._journal:
             self.doc.journal_start_op(name)
         try:

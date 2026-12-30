@@ -385,3 +385,56 @@ def test_clear_redaction_marks(tight_pdf):
     assert [a["type"] for a in pdf.annotations(0)] == ["Text"] and pdf.apply_redactions() == (0, 0)
     pdf.undo()
     assert pdf.redaction_marks() == {0: 2}
+
+
+def test_selection_ranges_run_across_pages(tmp_path):
+    path = str(tmp_path / "gaps.pdf")
+    doc = pymupdf.open()
+    for text in ("", "alpha beta gamma", "", "delta epsilon", ""):  # blank pages around and between
+        page = doc.new_page()
+        if text:
+            page.insert_text((72, 100), text, fontsize=12)
+            page.insert_text((72, 130), "second line", fontsize=12)
+    doc.save(path)
+    doc.close()
+    pdf = PdfDocument(path)
+    first, last = pdf.text_bounds()
+    assert first == (1, 0) and last == (3, 3)
+    assert pdf.range_text(first, last) == "alpha beta gamma\nsecond line\ndelta epsilon\nsecond line"
+    spans = pdf.range_spans(first, last)
+    assert [pno for pno, _ in spans] == [1, 3] and [len(rects) for _, rects in spans] == [2, 2]
+    # part of one page to part of another, with an empty page in between
+    start, end = pdf.word_position(1, (130, 98)), pdf.word_position(3, (80, 98))
+    assert pdf.range_text(start, end) == "gamma\nsecond line\ndelta"
+    assert pdf.range_rects(start, end, 2) == [] and pdf.range_rects(start, end, 0) == []
+    # a position on a page without text selects nothing there
+    assert pdf.range_text(pdf.word_position(0, (10, 10)), pdf.word_position(1, (75, 98))) == "alpha"
+    assert pdf.range_text((2, 0), pdf.page_end(2)) == ""
+    blank = str(tmp_path / "blank.pdf")
+    doc = pymupdf.open()
+    doc.new_page()
+    doc.save(blank)
+    doc.close()
+    assert PdfDocument(blank).text_bounds() is None
+
+
+def test_batch_makes_several_edits_one_undo_step(pdf_path):
+    pdf = PdfDocument(pdf_path)
+    pdf.add_note(0, (300, 300), "before", RED)
+    with pdf.batch("highlight"):
+        for pno, rects in pdf.range_spans(*pdf.text_bounds()):
+            pdf.add_markup(pno, "highlight", rects, (1, 1, 0))
+    assert [[a["type"] for a in pdf.annotations(p)] for p in range(3)] == [["Text", "Highlight"], ["Highlight"], ["Highlight"]]
+    pdf.undo()
+    assert [len(pdf.annotations(p)) for p in range(3)] == [1, 0, 0] and pdf.can_undo()
+    pdf.redo()
+    assert [len(pdf.annotations(p)) for p in range(3)] == [2, 1, 1]
+    # if anything in a batch fails, none of it stays
+    position = pdf._pos
+    with pytest.raises(RuntimeError):
+        with pdf.batch("underline"):
+            pdf.add_markup(1, "underline", [(72, 130, 200, 145)], RED)
+            raise RuntimeError("stop")
+    assert pdf._pos == position and [len(pdf.annotations(p)) for p in range(3)] == [2, 1, 1]
+    pdf.save()
+    assert reopen_types(pdf_path, 2)[0] == ["Highlight"]

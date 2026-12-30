@@ -95,7 +95,13 @@ class PdfView(QAbstractScrollArea):
 
         self._drag: dict | None = None
         self._pan = None
-        self._sel: dict | None = None  # text selection
+        # Text selection: {"start": (page, word), "end": (page, word)} plus
+        # per-page rectangles and the text, both worked out only when needed.
+        self._sel: dict | None = None
+        self._anchor: tuple | None = None  # (page, point) where selecting last began
+        self._scroll_timer = QTimer(self)  # scrolls while a selection is dragged past the edge
+        self._scroll_timer.setInterval(30)
+        self._scroll_timer.timeout.connect(self._autoscroll)
         self._selected: tuple[int, int] | None = None  # (page, annotation xref)
         self._pending_sig: dict | None = None  # chosen, waiting for a click
         self._float: dict | None = None  # placed, still adjustable
@@ -236,6 +242,10 @@ class PdfView(QAbstractScrollArea):
     def scrollContentsBy(self, dx: int, dy: int) -> None:
         self.viewport().update()
         self._schedule_render()
+        d = self._drag
+        if d and d["kind"] == "text":  # the text moved under a held mouse button
+            d["moved"] = True
+            self._extend_selection(d["pos"])
         page = self.current_page()
         if page != self._page:
             self._page = page
@@ -409,14 +419,14 @@ class PdfView(QAbstractScrollArea):
                 p.setBrush(QColor(255, 140, 0, 150) if current else QColor(255, 220, 0, 90))
                 p.drawRect(QRectF(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]))
         # text selection (or the markup being dragged out)
-        if self._sel and self._sel["pno"] == pno:
+        if self._sel and self._sel["start"][0] <= pno <= self._sel["end"][0]:
             color = QColor(accent)
             color.setAlpha(90)
             if self._drag and self._drag["kind"] == "text" and self.tool in MARKUP + ("redact",):
                 color = self._qcolor(self.tool)
                 color.setAlpha(120)
             p.setBrush(color)
-            for rect in self._sel["rects"]:
+            for rect in self._sel_rects(pno):
                 p.drawRect(QRectF(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]))
         p.setBrush(Qt.BrushStyle.NoBrush)
         d = self._drag
@@ -601,8 +611,89 @@ class PdfView(QAbstractScrollArea):
             "img": self._snapshot(pno, rect) if annot["type"] in RESIZABLE else None,
         }
 
+    # ------------------------------------------------------- text selection
+    def _select_range(self, start, end) -> None:
+        """Select the text from one (page, word) position to another."""
+        sel = {"start": start, "end": end, "rects": {}, "text": None}
+        pages = [start[0], end[0]] + list(range(start[0] + 1, end[0]))
+        has_text = any(self.pdf.range_rects(start, end, pno) for pno in pages)
+        self._sel = sel if has_text else None
+        self.viewport().update()
+
+    def _sel_rects(self, pno: int) -> list:
+        sel = self._sel
+        rects = sel["rects"].get(pno)
+        if rects is None:
+            rects = sel["rects"][pno] = self.pdf.range_rects(sel["start"], sel["end"], pno)
+        return rects
+
     def selected_text(self) -> str:
-        return self._sel["text"] if self._sel else ""
+        sel = self._sel
+        if not sel:
+            return ""
+        if sel["text"] is None:
+            busy = sel["end"][0] - sel["start"][0] > 20  # many pages take a moment
+            if busy:
+                QGuiApplication.setOverrideCursor(_Cur.WaitCursor)
+            try:
+                sel["text"] = self.pdf.range_text(sel["start"], sel["end"])
+            finally:
+                if busy:
+                    QGuiApplication.restoreOverrideCursor()
+        return sel["text"]
+
+    def select_all(self) -> bool:
+        """Select all the text in the document."""
+        bounds = self.pdf.text_bounds()
+        if bounds is None:
+            self.message.emit("This document has no text that can be selected")
+            return False
+        self.set_tool("select")
+        self._select_annot(None)
+        self._drag = None
+        self._select_range(*bounds)
+        self.message.emit("All text selected — Ctrl+C copies it")
+        return True
+
+    def _position_at(self, pos: QPointF) -> tuple[int, int]:
+        """The (page, word) position a viewport point stands for. Between
+        two pages, or beside one, that is the nearest end of the page."""
+        c = pos + self._scroll()
+        pno = self._index_at(c.y())
+        r = self._rects[pno]
+        if c.y() > r.bottom():
+            return self.pdf.page_end(pno)
+        if c.y() < r.top():
+            return (pno, 0)
+        return self.pdf.word_position(*self._to_page(pos, pno, clamp=True))
+
+    def _extend_selection(self, pos: QPointF) -> None:
+        """Select from where the drag began to viewport position *pos*."""
+        d = self._drag
+        ends = sorted((self.pdf.word_position(d["pno"], d["a"]), self._position_at(pos)))
+        self._select_range(*ends)
+
+    def _begin_text_drag(self, pno: int, pt, pos: QPointF, moved: bool = False) -> None:
+        self._drag = {"kind": "text", "pno": pno, "a": pt, "press": pos, "pos": pos, "moved": moved}
+
+    def _autoscroll_speed(self, pos: QPointF) -> int:
+        """Pixels to scroll per tick while the mouse is held at *pos*: the
+        further past the top or bottom edge, the faster."""
+        edge, height = 8, self.viewport().height()
+        if pos.y() < edge:
+            return -min(60, int(5 + (edge - pos.y()) * 0.5))
+        if pos.y() > height - edge:
+            return min(60, int(5 + (pos.y() - (height - edge)) * 0.5))
+        return 0
+
+    def _autoscroll(self) -> None:
+        d = self._drag
+        speed = self._autoscroll_speed(d["pos"]) if d and d["kind"] == "text" and d["moved"] else 0
+        if not speed:
+            self._scroll_timer.stop()
+            return
+        vbar = self.verticalScrollBar()
+        vbar.setValue(vbar.value() + speed)  # scrollContentsBy() extends the selection
 
     def has_selected_annot(self) -> bool:
         return self._selected is not None
@@ -649,6 +740,14 @@ class PdfView(QAbstractScrollArea):
                     pt = self._to_page(pos, pno, clamp=True)[1]
                     self._begin_annot_drag("resize", pno, annot, pt, mode)
                     return
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if self.tool == "select" and shift and self._anchor and self._anchor[0] < self.pdf.page_count:
+            # Shift+click: select from where the last selection began to here,
+            # however far the view was scrolled in between.
+            self._select_annot(None)
+            self._begin_text_drag(*self._anchor, pos, moved=True)
+            self._extend_selection(pos)
+            return
         if not hit:
             self._clear_selection()
             self._select_annot(None)
@@ -669,14 +768,15 @@ class PdfView(QAbstractScrollArea):
                 return
             self._select_annot(None)
             self._clear_selection()
-            self._drag = {"kind": "text", "pno": pno, "a": pt, "press": pos, "moved": False}
+            self._anchor = (pno, pt)
+            self._begin_text_drag(pno, pt, pos)
         elif tool in MARKUP:
             self._clear_selection()
-            self._drag = {"kind": "text", "pno": pno, "a": pt, "press": pos, "moved": False}
+            self._begin_text_drag(pno, pt, pos)
         elif tool == "redact":
             self._clear_selection()
             if self.pdf.word_at(pno, pt) is not None:  # starting on text: mark the text
-                self._drag = {"kind": "text", "pno": pno, "a": pt, "press": pos, "moved": False}
+                self._begin_text_drag(pno, pt, pos)
             else:  # starting anywhere else: draw a box
                 self._drag = {"kind": "shape", "pno": pno, "a": pt, "b": pt}
         elif tool == "ink":
@@ -699,15 +799,19 @@ class PdfView(QAbstractScrollArea):
             self._hover_at(pos)
             return
         pno = d["pno"]
-        pt = self._to_page(pos, pno, clamp=True)[1]
         kind = d["kind"]
-        if kind == "text":
+        if kind == "text":  # may run on to other pages, and scrolls at the edges
+            d["pos"] = pos
             if not d["moved"] and (pos - d["press"]).manhattanLength() > 4:
                 d["moved"] = True
             if d["moved"]:
-                rects, text = self.pdf.text_selection(pno, d["a"], pt)
-                self._sel = {"pno": pno, "rects": rects, "text": text} if rects else None
-        elif kind == "ink":
+                self._extend_selection(pos)
+                if self._autoscroll_speed(pos) and not self._scroll_timer.isActive():
+                    self._scroll_timer.start()
+            self.viewport().update()
+            return
+        pt = self._to_page(pos, pno, clamp=True)[1]
+        if kind == "ink":
             d["pts"].append(pt)
         elif kind == "shape":
             d["b"] = pt
@@ -727,6 +831,7 @@ class PdfView(QAbstractScrollArea):
         if event.button() != Qt.MouseButton.LeftButton or not self._drag:
             return
         d, self._drag = self._drag, None
+        self._scroll_timer.stop()
         pno, kind = d["pno"], d["kind"]
         if kind == "text":
             if self.tool in MARKUP and self._sel:
@@ -742,7 +847,7 @@ class PdfView(QAbstractScrollArea):
             if self.tool == "redact":
                 if abs(a[0] - b[0]) > 2 and abs(a[1] - b[1]) > 2:
                     box = (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
-                    self._mark_redaction(pno, [box], text=False)
+                    self._mark_redaction([(pno, [box])], text=False)
             elif abs(a[0] - b[0]) + abs(a[1] - b[1]) > 4:
                 self.pdf.add_shape(pno, self.tool, a, b, self._rgb(self.tool), self.style["width"])
                 self._edited(pno)
@@ -776,10 +881,9 @@ class PdfView(QAbstractScrollArea):
             return
         index = self.pdf.word_at(pno, pt)
         if index is not None:
-            w = self.pdf.words(pno)[index]
             self._drag = None
-            self._sel = {"pno": pno, "rects": [tuple(w[:4])], "text": w[4]}
-            self.viewport().update()
+            self._anchor = (pno, pt)
+            self._select_range((pno, index), (pno, index))
 
     def _hover_at(self, pos: QPointF) -> None:
         hit = self._to_page(pos)
@@ -899,27 +1003,43 @@ class PdfView(QAbstractScrollArea):
     # -------------------------------------------------------------- actions
     def copy_selection(self) -> None:
         if self._sel:
-            QGuiApplication.clipboard().setText(self._sel["text"])
+            QGuiApplication.clipboard().setText(self.selected_text())
             self.message.emit("Copied to clipboard")
 
-    def markup_selection(self, kind: str) -> None:
-        if not self._sel:
-            return
+    def _take_selection(self) -> list:
+        """The selection as [(page, line rectangles)]; it is cleared."""
         sel, self._sel = self._sel, None
-        self.pdf.add_markup(sel["pno"], kind, sel["rects"], self._rgb(kind))
-        self._edited(sel["pno"])
+        return self.pdf.range_spans(sel["start"], sel["end"]) if sel else []
+
+    def _edited_pages(self, pages: list) -> None:
+        if len(pages) <= 3:
+            for pno in pages:
+                self._edited(pno)
+        else:  # too many to redraw on the spot
+            self._invalidate()
+            self.documentChanged.emit(-1)
+
+    def markup_selection(self, kind: str) -> None:
+        spans = self._take_selection()
+        if spans:
+            with self.pdf.batch(kind):  # one undo step, however many pages
+                for pno, rects in spans:
+                    self.pdf.add_markup(pno, kind, rects, self._rgb(kind))
+            self._edited_pages([pno for pno, _ in spans])
 
     # ------------------------------------------------------------ redaction
-    def _mark_redaction(self, pno: int, rects: list, text: bool) -> None:
-        self.pdf.add_redaction(pno, rects, self._rgb("redact"), text=text)
-        self._edited(pno)
+    def _mark_redaction(self, spans: list, text: bool) -> None:
+        with self.pdf.batch("mark for redaction"):
+            for pno, rects in spans:
+                self.pdf.add_redaction(pno, rects, self._rgb("redact"), text=text)
+        self._edited_pages([pno for pno, _ in spans])
         self.message.emit("Marked for redaction — nothing is removed until you choose Apply Redactions")
 
     def redact_selection(self) -> None:
         """Mark the selected text for redaction."""
-        if self._sel:
-            sel, self._sel = self._sel, None
-            self._mark_redaction(sel["pno"], sel["rects"], text=True)
+        spans = self._take_selection()
+        if spans:
+            self._mark_redaction(spans, text=True)
 
     def _content_changed(self) -> None:
         """Text may have gone anywhere in the document."""
@@ -1019,7 +1139,7 @@ class PdfView(QAbstractScrollArea):
     def _pages_changed(self, goto: int | None = None) -> None:
         """The number of pages changed: forget everything keyed by page number."""
         self.cancel_signature()
-        self._drag = self._sel = self._selected = self._hover = None
+        self._drag = self._sel = self._selected = self._hover = self._anchor = None
         self._cache.clear()
         self._cache_bytes = 0
         self._tiles.clear()

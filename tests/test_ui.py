@@ -514,3 +514,176 @@ def test_saving_with_unapplied_redaction_marks_asks_first(win, monkeypatch):
     assert marks == [] and "lazy" not in text and "quick brown fox" in text
     assert asked == ["Redactions Not Applied"] * 3
     assert win.save() and len(asked) == 3  # nothing pending: no more questions
+
+
+def press(view, pos, modifiers=Qt.KeyboardModifier.NoModifier):
+    vp = view.viewport()
+    gpos = QPointF(vp.mapToGlobal(pos.toPoint()))
+    QApplication.sendEvent(vp, QMouseEvent(QEvent.Type.MouseButtonPress, pos, gpos, LEFT, LEFT, modifiers))
+
+
+def move(view, pos):
+    mouse(view.viewport(), QEvent.Type.MouseMove, pos, NONE, LEFT)
+
+
+def release(view, pos):
+    mouse(view.viewport(), QEvent.Type.MouseButtonRelease, pos, LEFT, NONE)
+
+
+def centre(view, text, pno=0) -> QPointF:
+    w = word(view, text, pno)
+    return at(view, pno, (w[0] + w[2]) / 2, (w[1] + w[3]) / 2)
+
+
+def test_select_all_copies_and_marks_up_the_whole_document(win):
+    view = win.view()
+    win.set_tool("highlight")
+    win.act_select_all.trigger()
+    everything = view.selected_text()
+    assert win.tool == "select" and "All text selected" in win.statusBar().currentMessage()
+    assert everything.startswith("Page 1\nMarginalia test document") and everything.endswith("bottom of this page.")
+    assert [everything.count(f"Page {n}") for n in (1, 2, 3)] == [1, 1, 1] and everything.count("lazy") == 3
+    view.grab()  # paints the selection on the visible pages only
+    assert set(view._sel["rects"]) <= {0, 1}
+    win.act_copy.trigger()
+    assert QGuiApplication.clipboard().text() == everything
+    view.markup_selection("highlight")
+    assert [types(view, p) for p in range(3)] == [["Highlight"]] * 3 and view.selected_text() == ""
+    win.act_undo.trigger()  # one step, although three pages were marked
+    assert [types(view, p) for p in range(3)] == [[]] * 3 and not view.pdf.can_undo()
+    key(view, Qt.Key.Key_Escape)
+    win.act_select_all.trigger()
+    key(view, Qt.Key.Key_Escape)
+    assert view.selected_text() == ""
+
+
+def test_select_all_without_text_says_so(win, tmp_path):
+    path = str(tmp_path / "scan.pdf")
+    doc = pymupdf.open()
+    doc.new_page()
+    doc.save(path)
+    doc.close()
+    assert win.open_file(path)
+    win.act_select_all.trigger()
+    assert win.view().selected_text() == "" and "no text" in win.statusBar().currentMessage()
+
+
+def test_drag_selection_runs_on_to_the_next_page(win):
+    view = win.view()
+    start, end = centre(view, "quick", 0), centre(view, "brown", 1)
+    press(view, start)
+    move(view, start + QPointF(30, 0))
+    assert view.selected_text() == "quick brown"
+    move(view, end)  # may well be below the window: the position still counts
+    text = view.selected_text()
+    assert text.startswith("quick brown fox") and text.endswith("Page 2\nMarginalia test document\nThe quick brown")
+    move(view, start + QPointF(30, 0))  # and back again
+    assert view.selected_text() == "quick brown"
+    move(view, end)
+    release(view, end)
+    assert view.selected_text() == text and not view._scroll_timer.isActive()
+    # the same drag with the highlighter marks both pages in one step
+    win.set_tool("highlight")
+    press(view, centre(view, "quick", 0))
+    move(view, centre(view, "brown", 1))
+    release(view, centre(view, "brown", 1))
+    assert types(view, 0) == ["Highlight"] and types(view, 1) == ["Highlight"]
+    win.act_undo.trigger()
+    assert types(view, 0) == [] and types(view, 1) == []
+
+
+def test_dragging_past_the_edge_scrolls_and_keeps_selecting(win):
+    view = win.view()
+    vbar = view.verticalScrollBar()
+    assert vbar.value() == 0
+    start = centre(view, "quick", 0)
+    below = QPointF(start.x(), view.viewport().height() + 60)
+    press(view, start)
+    move(view, start + QPointF(10, 10))
+    assert not view._scroll_timer.isActive()  # still inside the window: nothing scrolls
+    move(view, below)
+    assert view._scroll_timer.isActive()
+    seen = []
+    for _ in range(400):
+        view._autoscroll()  # what the timer does every 30 ms
+        seen.append(view._sel["end"][0])
+        if seen[-1] == 2:
+            break
+    assert vbar.value() > 0 and seen[0] <= 1 and seen[-1] == 2 and seen == sorted(seen)
+    text = view.selected_text()
+    # everything from the first word, through all of page 2, into page 3
+    assert text.startswith("quick brown fox") and text.count("Page 2") == 1 and text.endswith("\nPage")
+    # holding the mouse above the top edge scrolls back up, and the selection shrinks again
+    above = QPointF(start.x(), -80)
+    move(view, above)
+    for _ in range(400):
+        view._autoscroll()
+        if vbar.value() == 0:
+            break
+    assert vbar.value() == 0 and view._sel["end"][0] == 0
+    move(view, start + QPointF(10, 10))
+    view._autoscroll()
+    assert not view._scroll_timer.isActive()
+    release(view, start + QPointF(10, 10))
+
+
+def test_mouse_wheel_while_holding_the_button_extends_the_selection(win):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QWheelEvent
+
+    view = win.view()
+    vp = view.viewport()
+    pos = centre(view, "quick", 0)
+    press(view, pos)
+    assert view.selected_text() == ""
+    for _ in range(12):  # scroll down with the button still held, without moving the mouse
+        wheel = QWheelEvent(
+            pos, QPointF(vp.mapToGlobal(pos.toPoint())), QPoint(), QPoint(0, -120), LEFT,
+            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+        )  # fmt: skip
+        QApplication.sendEvent(vp, wheel)
+    assert view.verticalScrollBar().value() > 0
+    text = view.selected_text()
+    assert text.startswith("quick") and view._sel["end"][0] >= 1 and "Page 2" in text
+    release(view, pos)
+    assert view.selected_text() == text
+
+
+def test_shift_click_selects_from_the_last_click_across_a_scroll(win):
+    view = win.view()
+    click(view, 0, *((lambda w: ((w[0] + w[2]) / 2, (w[1] + w[3]) / 2))(word(view, "fox"))))
+    assert view.selected_text() == ""
+    view.goto_page(2)
+    target = centre(view, "jumps", 2)
+    press(view, target, Qt.KeyboardModifier.ShiftModifier)
+    release(view, target)
+    text = view.selected_text()
+    assert text.startswith("fox jumps over") and text.endswith("Page 3\nMarginalia test document\nThe quick brown fox jumps")
+    assert text.count("Page 2") == 1
+    # another Shift+click moves the far end, keeping the same starting point
+    nearer = centre(view, "Marginalia", 2)
+    press(view, nearer, Qt.KeyboardModifier.ShiftModifier)
+    release(view, nearer)
+    assert view.selected_text().endswith("Page 3\nMarginalia")
+    # double-click picks a word, and Shift+click then extends from that word
+    view.goto_page(0)
+    QApplication.sendEvent(
+        view.viewport(),
+        QMouseEvent(QEvent.Type.MouseButtonDblClick, centre(view, "lazy"), QPointF(), LEFT, LEFT, Qt.KeyboardModifier.NoModifier),
+    )
+    assert view.selected_text() == "lazy"
+    press(view, centre(view, "quick"), Qt.KeyboardModifier.ShiftModifier)
+    release(view, centre(view, "quick"))
+    assert view.selected_text() == "quick brown fox jumps over the lazy"
+
+
+def test_redaction_marks_from_a_selection_over_two_pages_undo_together(win):
+    view = win.view()
+    win.set_tool("redact")
+    press(view, centre(view, "lazy", 0))
+    move(view, centre(view, "Page", 1))
+    release(view, centre(view, "Page", 1))
+    assert set(types(view, 0)) == {"Redact"} and types(view, 1) == ["Redact"]
+    assert view.pdf.redaction_marks() == {0: len(types(view, 0)), 1: 1}
+    win.act_undo.trigger()
+    assert types(view, 0) == [] and types(view, 1) == [] and not view.pdf.can_undo()
